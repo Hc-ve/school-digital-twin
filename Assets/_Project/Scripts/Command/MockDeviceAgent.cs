@@ -883,6 +883,13 @@ namespace SchoolTwin.Command
                     // 分档过的 68W 打回 42W —— 档位只在开局生效一次，一点就废。
                     // 两处都走 `LightSeedWatt`，改档位只改一个方法。
                     case "Light": watt = on ? LightSeedWatt(twinId) : 0f; break;
+
+                    // 【P60】饮水机：必须与播种值同源（InteriorDeviceDataAnchors
+                    // `DispenserPowerSeed = 840f`）。不写这个 case 会走 default 的 1f，
+                    // 于是点「电源 开」后 Power 从 840 掉到 1W —— 按钮有反应但数值是假的，
+                    // 面板看起来仍像关机。改档位时两处要一起改（这里 + 播种处）。
+                    case "Dispenser": watt = on ? 840f : 0f; break;
+
                         case "AC": watt = on ? 1.2f : 0f; break;      // 量程 0~3.5kW，警告线 3
                         // 量程 0~3000W（整间 10 台 × 300W）。开 = 10 台 × 180W = 1800W，
                         // 与 SeedInitialState 的初值必须一致，否则「点开」会看起来像跳变。
@@ -918,6 +925,12 @@ namespace SchoolTwin.Command
                     // `TwinAnchor.RunningOnlyMetrics`：运行期指标在设备关机时不参与报警。
                     if (string.Equals(type, "Light", StringComparison.Ordinal))
                         SetState(twinId, "Brightness", on ? 80f : 0f);
+
+                    // 【P60 同款】饮水机：只改 Power 不改 Status，面板就出现「0W 但状态=开启」
+                    // —— 主理人实测报障。Status 是设备的开/关态，必须与电源一起走，
+                    // 与上面灯的 Brightness 同一个道理（派生指标跟着主开关）。
+                    if (string.Equals(type, "Dispenser", StringComparison.Ordinal))
+                        SetState(twinId, "Status", on ? 1f : 0f);
 
                     // 【P3】机房整间（`PC/Room_01`）→ **联动 18 个座位点位**。
                     //

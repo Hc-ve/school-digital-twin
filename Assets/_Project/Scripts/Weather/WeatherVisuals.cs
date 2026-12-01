@@ -45,6 +45,19 @@ namespace SchoolTwin.Weather
         // 粒子 simulationSpace=World，旧粒子留在原地继续落，跨格瞬间也无断层。
         // 盒尺寸/发射率/粒子数全不变 → FPS 零影响（实测放大盒到 240m 会掉帧，故不采用）。
         private const float EmitSnapGrid = 24f;
+
+        // 【P60】半空补播的水平半径（米）：以角色为圆心收窄到 24m。
+        // 主发射盒半宽 61m（AreaSize 64 被密度放大到 122），补播若撒满全盒，
+        // 角色周围只分到 (24/61)²≈15% 的粒子 —— 跨格后新位置前缘就成了空窗。
+        // 收窄到 24m 后同样粒子数集中在视野内，密度 ~6.5×，总发射率不变（FPS 零影响）。
+        // 24m ≈ 发射盒半宽的 40%，也大于第三人称相机视距内的雪幕范围。
+        private const float AirFillRadius = 24f;
+
+        // 【P57】两层室内带的高度上限（米）。1F 地面 -0.5 起：1F 层高 ~3.3 + 2F 层高 ~3.56
+        // ≈ 6.9 —— 补播出生高度低于此值且落在登记房间矩形内的粒子 = 直接生在屋里，
+        // 一律跳过（见 EmitAirFill 内的判定）；高于此值的出生在楼顶上方，落点是楼顶/楼外
+        // （穿过室内的部分仍由 CullIndoorParticles 兜底）。
+        private const float RoomCullHeight = 7f;
         // 【P43 追加 11-17 二轮】发射高度随相机自适应：自由相机（F3）升到高空俯瞰时，
         // 固定 60m 的发射面就是一顶"雪天花板"—— 主理人航拍截图里看到的正是它。
         // 实际发射 Y = max(地面+60, 相机+40)，封顶 地面+250（封顶是为了给寿命解析式与
@@ -59,7 +72,12 @@ namespace SchoolTwin.Weather
         // 按新寿命重算：12000×8s ≈ 9.6 万存活（体积密度 ≈0.84 粒/m³，前视切片
         // ~470 粒，图2量级）。maxParticles 150000 容纳 9.6 万富余。
         // 灯下提亮由 PrecipitationLit 的解析距离场负责（单 pass，密度上调零过绘代价）。
-        private const float SnowRateMax = 12000f; // snow = 1 时每秒发射数
+        // 【P56 · 2026-11-20 主理人对比裁决】参考图（现实实拍）的雪幕密度/氛围明显更密，
+        // 当前 play「灯光刚好但少了仿真感觉」——灯光参数零改动，只提雪密度：
+        // 12000 → 18000（存活 14.4 万 + 补播 1.7 万 = 16 万，maxParticles 同步 17 万）。
+        // 密度 +50%，灯旁「亮粒密度」再乘光柱系数 +55%（0.07→0.045），合计 ~2.3 倍
+        // 逼近参考图灯周雪幕，而灯光本体（spot/glow/光池）不碰——过曝红线不破。
+        private const float SnowRateMax = 18000f; // snow = 1 时每秒发射数
 
         // 落地反馈
         private const float SplashArea = 18f;      // 雨滴溅射覆盖范围（相机脚下）。26→18：水花改成"贴地闪光"后
@@ -125,6 +143,10 @@ namespace SchoolTwin.Weather
         private ParticleSystem rainPs, snowPs;
         private ParticleSystem splashPs;
         private Transform splashRoot;
+
+        // 【P52】半空补播的私有随机源（P14-29：禁 UnityEngine.Random——会推进全局
+        // 随机态，让飘雪/灯光与无关系统产生关联）。EmitParams 为 struct，逐粒发射零 GC。
+        private System.Random _airFillRng;
         private Transform snowGround;
         private Material snowGroundMat;
 
@@ -488,7 +510,10 @@ namespace SchoolTwin.Weather
                 pr.velocityScale = 0.055f;                 // 拉成雨丝
                 pr.lengthScale = 2.4f;
                 pr.minParticleSize = 0f;
-                pr.maxParticleSize = 0.6f;
+                // 【P55 → P60】0.6 → 0.03 → 0.02：与雪同口径的近景钳制。
+                // 0.06m 雨丝贴脸 0.5m 时 ~60px；参考图雨丝只有 ~15px 级别，
+                // 0.02 → 1080p 上限 21px，更贴近实拍。远景不受钳线影响，雨幕密度不变。
+                pr.maxParticleSize = 0.02f;
                 pr.shadowCastingMode = ShadowCastingMode.Off;
                 pr.receiveShadows = false;
                 var m = ProceduralAssets.MakePrecipitationMaterial(ProceduralAssets.RainStreak, Color.white, "ProcRainMat");
@@ -544,7 +569,10 @@ namespace SchoolTwin.Weather
             // 【P50 2026-11-19】主理人实测"雪粒子像纸片、近景远景都太大" → 先砍到 0.05~0.09；
             // 二轮反馈"抬头满天、平视几乎空"（体积几何 + 尺寸过小致中远距离亚像素）→ 回调到 0.07~0.12：
             // 比纸片小、比 0.05 档平视可见。Billboard 近大远小是透视，缩小同时改善近/远景。
-            main.startSize = new ParticleSystem.MinMaxCurve(0.07f, 0.12f);
+            // 【P60 二次修正】startSize 0.07~0.12 → 0.045~0.075：maxParticleSize 0.02 实测
+            // 近景仍像核桃——因为钳的是"屏幕占比上限"，贴脸 0.12m 世界尺寸本身就大。
+            // 直接缩世界尺寸才是根治。远景雪幕靠 18000/s 的高发射率维持（缩小后略稀但仍在）。
+            main.startSize = new ParticleSystem.MinMaxCurve(0.045f, 0.075f);
             main.startColor = new Color(1f, 1f, 1f, 0.9f);
             main.gravityModifier = 0f;                     // 【P47】重力归零：恒定终端速度下落（见 vel.y 注释）
             main.simulationSpace = ParticleSystemSimulationSpace.World;
@@ -554,7 +582,7 @@ namespace SchoolTwin.Weather
             // High(×2)≈29 万被 150k 截顶——暴雪预设的上限，可接受。
             // （原 45000 配 520 粒/秒；密度上调后缓冲必须配套，否则缓冲满会
             //  静默截断发射——P13 写过这条教训，见 BuildRain 同款注释。）
-            main.maxParticles = 120000;   // 【P47】150k → 120k：撒播高度 28m + 盒 64m 后稳态存活 ~7 万，留足余量
+            main.maxParticles = 170000;   // 【P56】12万→17万：雪密度 18000（存活 14.4 万+补播 1.7 万=16 万）留 6% 余量
             main.scalingMode = ParticleSystemScalingMode.Hierarchy;
 
             var em = ps.emission;
@@ -606,7 +634,13 @@ namespace SchoolTwin.Weather
             {
                 pr.renderMode = ParticleSystemRenderMode.Billboard;
                 pr.minParticleSize = 0f;
-                pr.maxParticleSize = 1f;
+                // 【P55 2026-11-20 主理人裁决 → P60 再收一档】近景雪粒偏大 → 以现实实拍参考图为基准钳制。
+                // 0.12m 粒子贴脸 0.5m 时约 120px（屏高 11%），参考图同距离只有 ~20px；
+                // maxParticleSize 按「屏高占比」钳单粒最大显示：0.03 → 32px，P60 再收 0.02 → 21px。
+                // 只钳近景——远景 20m 处 0.12m 粒子仅 ~3px 远低于钳线，P50「0.05 档平视空」
+                // 的教训不受影响（startSize 0.07~0.12 原样保远景可见性，远近尺寸比 40:1→6:1）。
+                // 主理人参考图：近景雪粒再小一点"勉强能过"，故取 0.02 不再往下（再小远景雪幕会稀）。
+                pr.maxParticleSize = 0.02f;
                 pr.shadowCastingMode = ShadowCastingMode.Off;
                 pr.receiveShadows = false;
                 var m = ProceduralAssets.MakePrecipitationMaterial(ProceduralAssets.Snowflake, Color.white, "ProcSnowMat");
@@ -2163,13 +2197,25 @@ namespace SchoolTwin.Weather
                 else { auditSnowInRoom = -1; auditSnowTotal = -1; auditSnowStill = -1; }
                 return;
             }
-            if (!indoor || ceilDist < 0f)              // 不在室内 / 没测到天花板 → 不剔
-            {
-                if (isRain) { auditRainInRoom = -1; auditRainTotal = -1; auditRainStill = -1; }
-                else { auditSnowInRoom = -1; auditSnowTotal = -1; auditSnowStill = -1; }
-                return;
-            }
-            if (!roomValid)                            // 房间边界还没测出来 → 宁可不动
+            // 【P60】室内判据放宽：射线被家具挡住时 indoor=false、ceilDist≈0.5（实测食堂
+            // (-49,25) 命中桌面上表面，normal 朝上 → 不算室内），但 TwinRoomBounds
+            // 表明确登记了食堂/礼堂矩形（111 盏灯验证过）。此时仍应剔除室内粒子。
+            // 表命中就按"登记房间"处理，天花板高度用 RoomCullHeight 兜底（下面 ceilWorldY）。
+            Transform cullPrNow = PlayerRoot();
+            Vector3 playerXZ = cullPrNow != null ? cullPrNow.position : cam.transform.position;
+            bool tableIndoor = SchoolTwin.Twin.TwinRoomBounds.IsInsideAnyRoom(
+                playerXZ.x, playerXZ.z);
+            // 【P60 三次修正】室内权威 = 房间表 OR（射线判室内 且 天花板不是树冠）。
+            // 只认表会漏掉"教室门前过道"这类过渡带：实测办公室2F饮水机旁 (0,3.6,33)
+            // indoor=True、roomValid=True，但 z=33 不在任何登记矩形（教室 MinZ=35）→ 漏剔。
+            // 只认射线又会被树冠骗（树林区 ceilName=Tree2(Clone) → 雪被剔光）。
+            // 两者取或 + 树冠排除，同时覆盖：登记房间 / 射线能确认为真天花板的过道 / 室外树林。
+            bool ceilIsTree = !string.IsNullOrEmpty(ceilName) &&
+                (ceilName.IndexOf("Tree", System.StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 ceilName.IndexOf("树", System.StringComparison.Ordinal) >= 0);
+            bool rayIndoor = indoor && ceilDist >= 0f && roomValid && !ceilIsTree;
+            bool doCull = tableIndoor || rayIndoor;
+            if (!doCull)
             {
                 if (isRain) { auditRainInRoom = -1; auditRainTotal = -1; auditRainStill = -1; }
                 else { auditSnowInRoom = -1; auditSnowTotal = -1; auditSnowStill = -1; }
@@ -2220,7 +2266,11 @@ namespace SchoolTwin.Weather
             // ══════════════════════════════════════════════════════════════
             Transform cullPr = PlayerRoot();
             float floorY = cullPr != null ? cullPr.position.y : groundY;
-            float ceilWorldY = floorY + ceilDist;
+            // 【P60】射线被家具挡住时 ceilDist 可能是 0.48（命中桌面）甚至 -1，
+            // 此时用 RoomCullHeight 兜底（两层室内带上限），否则剔除区间会被压扁，
+            // 食堂/礼堂天花板上方的雪落下来穿屋而入。
+            float effectiveCeilDist = (ceilDist > RoomCullHeight * 0.5f) ? ceilDist : RoomCullHeight;
+            float ceilWorldY = floorY + effectiveCeilDist;
 
             // ══════════════════════════════════════════════════════════════
             // 【P13 第七次修：纵向剔除上界必须覆盖整个雨柱，不能截在天花板】
@@ -2290,13 +2340,23 @@ namespace SchoolTwin.Weather
                 if (p.y > cullTopY) continue;
                 if (p.y < floorY - 0.5f) continue;
 
-                // ② 横向：必须在**这个房间**的矩形内。
+                // ② 横向：当前房间矩形 **或** 全场登记表命中。
                 //    四边分别判，因为走廊两个方向长、两个方向窄；
                 //    用同一个半径会把窄那两侧的窗外雨一起误杀。
                 float dx = p.x - c.x;
                 float dz = p.z - c.z;
-                if (dx > roomMaxX || dx < roomMinX) continue;   // 窗外 / 墙外 → 保留
-                if (dz > roomMaxZ || dz < roomMinZ) continue;
+                bool inMeasuredRoom = dx <= roomMaxX && dx >= roomMinX &&
+                                      dz <= roomMaxZ && dz >= roomMinZ;
+
+                // 【P60】补全场登记表兜底：射线量出的矩形只覆盖角色两侧各 18m，
+                // 而走廊实际 70m 长（x -45~25）、食堂在 x -55~-43 完全不在其中。
+                // 实测玩家在 (-16,31) 时矩形只到 x=-34.35，走廊西段与食堂的粒子
+                // 全被上面的 `inMeasuredRoom=false` 保留 → 室内穿透（雪明显、雨暗所以不明显）。
+                // 用登记房间表兜底这些区域；同层由上面的纵向区间 [floorY-0.5, cullTopY]
+                // 保证（走廊1F/2F 虽共用 XZ 表项，但角色根 y 已把另一层排除），不会误杀窗外。
+                bool inRegisteredRoom = inMeasuredRoom ||
+                    SchoolTwin.Twin.TwinRoomBounds.IsInsideAnyRoom(p.x, p.z);
+                if (!inRegisteredRoom) continue;   // 窗外 / 墙外 → 保留
 
                 inRoom++;
                 // Kill：剩余寿命清零，粒子在下一帧自然消失。
@@ -3971,11 +4031,24 @@ namespace SchoolTwin.Weather
                     outdoorGroundY + MaxEmitAGL);
                 // 【P50】xz 吸附到 24m 网格（见 EmitSnapGrid 注释）：格内走动发射盒静止，
                 // 雪原地持续下落不随人移动；跨格才跳，世界空间旧粒子留在原地填补空窗。
+                // 【P52 订正】当时注释写「新旧覆盖区重叠 31m」是按旧盒 110（半宽 55）算的；
+                // AreaSize 已收 64 → 半宽 32，实际重叠只有 8m——吸附只能**缩短**空窗、
+                // 不能根除，根除靠下面的 EmitAirFill 半空补播（见该方法注释）。
                 float snapX = Mathf.Round(anchorSrc.x / EmitSnapGrid) * EmitSnapGrid;
                 float snapZ = Mathf.Round(anchorSrc.z / EmitSnapGrid) * EmitSnapGrid;
                 Vector3 emitPos = new Vector3(snapX, emitY, snapZ);
                 if (rainPs != null) rainPs.transform.position = emitPos;
                 if (snowPs != null) snowPs.transform.position = emitPos;
+
+                // 【P60】半空补播：每拍向盒内播一批出生高度随机的粒子（见 EmitAirFill 注释）
+                //
+                // 【P60 根治雪幕空窗】补播中心必须是**角色实际位置 anchorSrc**，
+                // 不能用吸附后的格中心 emitPos：格中心最远离角色 12m，且补播原本撒满
+                // 整个 122m 盒，角色周围 24m 只分到 ~8% 的量 → 跨格后前缘空窗。
+                // 改成以角色为圆心、半径 AirFillRadius 的圆内均匀撒，同样 675 粒
+                // 集中在玩家周围（密度 ~6.5×），总粒子数与 FPS 都不变。
+                EmitAirFill(rainPs, emitPos, emitY, outdoorGroundY, false, anchorSrc);
+                EmitAirFill(snowPs, emitPos, emitY, outdoorGroundY, true, anchorSrc);
             }
 
             // 积雪地形跟随：让雪盖住抬高的花坛/台阶，而不是浮在半空露出硬边。
@@ -3996,6 +4069,115 @@ namespace SchoolTwin.Weather
         /// 性能：平面 10 段细分 = 121 个顶点，每顶点一条短距离向下射线。只在相机移动超过
         /// 0.25m（或刚开雪）时重算，静止时直接跳过；射线距离仅 12m、且忽略玩家胶囊与触发器。
         /// </summary>
+        /// <summary>
+        /// 【P52 2026-11-20 主理人报障「站着身边有雪，走出一片区域后近处没雪、远处却有雪飘落」】
+        ///
+        /// 根因链（MCP 运行时取证 + 代码链路复核）：
+        ///   ① 雨雪都从 emitY（≈室外地面+EmitHeight=28m）的 **0.5m 薄片**出生（shape.scale.z=0.5），
+        ///      下落全程 7~8s——玩家**站着不动**时同一位置持续发射，8s 后空中进入稳态，
+        ///      身边到处是雪（主理人图 1）；
+        ///   ② 玩家**走到新位置**时，「身边上空」的存量粒子是 8 秒前（当时玩家还在原地）发射的，
+        ///      新位置头顶的薄片要重新等 7~8s 才有粒子落到眼前；而**身后旧区域**上空的存量
+        ///      还在继续落——这正是主理人图 2「远处有雪飘落、近处却没有」的完整解释。
+        ///      用户实测「小区域内快速奔跑效果保持、出区域才断」与此吻合：8s 内往返的
+        ///      小范围早已被反复发射填满，走出那片"8s 足迹圆"才露馅。
+        ///   ③ P50 的 24m 网格吸附把"持续拖尾"改成"每格一次空窗"，但 AreaSize 收到 64 后
+        ///      新旧覆盖只重叠 8m（订正见 UpdateGround 注释），空窗仍真实存在。
+        ///
+        /// 修法：每拍（UpdateGround 的 0.15s 节奏）向发射盒内**补播一批出生高度随机**的粒子
+        /// （y ∈ [地面+1.5, emitY-0.5]），寿命按「剩余落程」解析——**落地即灭，零穿地**。
+        /// 这些粒子出生即在半空 → 玩家走进任何区域，身边立刻有"已在半空"的雨雪；
+        /// 连续补播下每个高度都有粒子出生，与"从天而降的存量"无法区分（无出生线）。
+        ///
+        /// 伪装成存量粒子的两个要点：
+        ///   · **速度接续**：把补播粒子当作「从 emitY 出生、已落了 h_above」的主粒子——
+        ///     雨（g=12.75 加速体系）给当前速度 √(v₀²+2g·h_above)，剩余寿命按剩余落程解解析式；
+        ///     雪（恒速体系）给 v_start+3.5，剩余寿命 = 剩余落程 ÷ 落速。速度剖面与主粒子逐点一致。
+        ///   · **外观同参**：size/color/噪声/风（模块作用于所有粒子）全部沿用主系统配置。
+        ///
+        /// 补播量 = 主发射率 × 0.25 × 拍长。主率从 emission 读——Apply 的全部倍率
+        /// （昼夜闸/灯具开关/密度档/indoorFade）天然同源，rate=0（白天/室内关）时补播自动停。
+        /// 性能：稳态补播活跃 ≈ 主率×0.25×平均落时(~3.7s) ≈ 雪 1.1 万（+12% GPU），
+        /// 雪 12 万缓冲（稳态 9.6+1.1=10.7 万）与雨 4.5 万缓冲均装得下，不用动。
+        /// </summary>
+        private void EmitAirFill(ParticleSystem ps, Vector3 emitPos, float emitY, float groundY, bool snow, Vector3 anchor)
+        {
+            if (ps == null || !ps.gameObject.activeInHierarchy || !ps.gameObject.activeSelf) return;
+            if (groundY >= emitY - 2f) return;   // 落程不足 2m（极端航拍贴地）时没有半空可播
+
+            float rate = ps.emission.rateOverTime.constant;
+            if (rate <= 0.5f) return;            // 主链路没在发射（白天/关灯/密度 0）→ 补播同步停
+
+            int n = Mathf.CeilToInt(rate * 0.25f * 0.15f);
+            if (n <= 0) return;
+
+            if (_airFillRng == null) _airFillRng = new System.Random(71109);
+            System.Random rng = _airFillRng;
+
+            // 【P60】以角色为圆心、AirFillRadius 为半径的圆内均匀采样（极坐标 √u 保证面积均匀，
+            // 直接均匀取 r 会在圆心堆积）。替代原先"撒满 122m 全盒 → 角色周围只有 15%"的分布。
+            float half = AirFillRadius;
+            int written = 0;
+            for (int i = 0; i < n; i++)
+            {
+                // xz 以**角色**为圆心、AirFillRadius 半径的圆内均匀（√u 面积均匀，非圆心堆积）
+                double ang = rng.NextDouble() * 2.0 * System.Math.PI;
+                double rad = System.Math.Sqrt(rng.NextDouble()) * half;
+                float px = anchor.x + (float)(System.Math.Cos(ang) * rad);
+                float pz = anchor.z + (float)(System.Math.Sin(ang) * rad);
+                float py = groundY + 1.5f + (float)rng.NextDouble() * (emitY - groundY - 2f);
+
+                // 【P57 主理人报障「室内出现雨雪粒子（雨很浅）」】补播出生点直接落在
+                // 登记房间的室内高度带内就跳过——这些粒子是「直接生在屋里」，Cull 的
+                // 0.15s 节拍剔不过来（主发射从 28m 落下要 7s，Cull 有时间清；补播出生即室内）。
+                // 表驱动 O(矩形数) 次浮点比较，零射线零分配（理由见 TwinRoomBounds.IsInsideAnyRoom）。
+                // y ≥ RoomCullHeight（两层室内带上限）的保留——它们出生在楼顶上方，
+                // 落下去是「落在楼顶/楼外」，穿过室内的部分仍由 Cull 兜底。
+                if (py < RoomCullHeight && SchoolTwin.Twin.TwinRoomBounds.IsInsideAnyRoom(px, pz)) continue;
+
+                // 【编译修正】ParticleSystem.Emit(Particle[], int) 重载在 2022.3 不存在
+                // （CS1503）——改用 EmitParams 逐粒发射：struct 复用、零 GC，
+                // 每拍 ~700 次单粒 Emit 的开销与引擎内部 spawn 同量级。
+                ParticleSystem.EmitParams ep = new ParticleSystem.EmitParams();
+                float hAbove = emitY - py;     // 伪装「从 emitY 出发、已落 hAbove」
+                float hBelow = py - groundY;   // 剩余落程
+
+                if (snow)
+                {
+                    // 恒速体系：initial(0.25~0.6) + vel.y 模块(-3.5) → 恒定 3.75~4.1，
+                    // 与主粒子一致。EmitParams 只给初速，模块对补播粒子同样叠加。
+                    float vStart = 0.25f + (float)rng.NextDouble() * 0.35f;
+                    float vNow = vStart + 3.5f;
+                    ep.velocity = new Vector3(0f, -vNow, 0f);
+                    // 与主粒子 0.045~0.075 同口径缩小（P60），否则补播粒子贴脸仍是核桃大小
+                    ep.startSize = 0.045f + (float)rng.NextDouble() * 0.03f;
+                    ep.startColor = new Color32(255, 255, 255, 230);          // 主粒子 (1,1,1,0.9)
+                    ep.startLifetime = hBelow / vNow * 0.97f;                 // 落地即灭（防速度随机导致穿地）
+                }
+                else
+                {
+                    // 加速体系（g=12.75，与 BuildRain gravityModifier=1.3 一致）：
+                    // 主粒子在高度 py 的当前速度 = √(v₀² + 2g·hAbove)，剩余寿命按剩余落程解
+                    // 带初速解析式（与 UpdateRainLifetime 同一套公式，参数必须同源）。
+                    const float G = 9.81f * 1.3f;
+                    const float V0 = 0.2f;
+                    float vStart = (float)rng.NextDouble() * 0.4f;
+                    float vNow = Mathf.Sqrt(vStart * vStart + 2f * G * hAbove);
+                    ep.velocity = new Vector3(0f, -vNow, 0f);
+                    ep.startSize = 0.035f + (float)rng.NextDouble() * 0.025f;
+                    ep.startColor = new Color32(184, 209, 245, 140);          // 主粒子 (0.72,0.82,0.96,0.55)
+                    float tRem = (-vNow + Mathf.Sqrt(vNow * vNow + 2f * G * hBelow)) / G;
+                    ep.startLifetime = Mathf.Max(0.9f, tRem * 0.97f);         // 与 UpdateRainLifetime 同序（先收 3% 再钳下限）
+                    ep.rotation = (float)rng.NextDouble() * 6.2831853f;       // 主粒子 startRotation 同款随机
+                }
+
+                ep.position = new Vector3(px, py, pz);
+                ps.Emit(ep, 1);
+                written++;
+            }
+            // written 仅作护栏计数（P57 判据口径），逐粒 Emit 不存在"未填槽混入"问题。
+        }
+
         private void DrapeSnow(Vector3 anchorXZ)
         {
             if (snowMesh == null || snowBaseVerts == null || snowWorkVerts == null) return;

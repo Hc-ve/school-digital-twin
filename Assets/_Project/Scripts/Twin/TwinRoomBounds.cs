@@ -131,6 +131,30 @@ namespace SchoolTwin.Twin
             return Find(zone) >= 0;
         }
 
+        /// <summary>
+        /// 【P57】点 (x, z) 是否落在**任何**登记房间的矩形内（不看层别——1F/2F 的 XZ
+        /// 本来就重叠，调用方用高度参数自己区分）。
+        ///
+        /// 为什么 WeatherVisuals 的雨雪半空补播要用它：主发射的粒子从 28m 薄片出生、
+        /// 下落 7~8s，落进室内由 CullIndoorParticles 逐粒剔（它只剔「相机所在房间」，
+        /// 那是唯一有完整判定链的房间）；而 P52 补播的粒子**出生即在半空**、xz 覆盖
+        /// 整个发射盒——落在任何登记房间内的粒子都是「直接生在屋里」，玩家一转头
+        /// 就能看见（Cull 的 0.15s 节拍剔不过来）。所以补播在出生前就查这张表跳过。
+        ///
+        /// 为什么不用 Physics / Renderer 判定：本表是 2026-10-22 逐个实测反推的房间
+        /// 真值（111 盏灯验证过归属），O(矩形数) 次浮点比较，零射线零分配——
+        /// 补播每拍几百粒的频度下，只有表驱动才够便宜。
+        /// </summary>
+        public static bool IsInsideAnyRoom(float x, float z)
+        {
+            for (int i = 0; i < Boxes.Length; i++)
+            {
+                Box b = Boxes[i];
+                if (x >= b.MinX && x <= b.MaxX && z >= b.MinZ && z <= b.MaxZ) return true;
+            }
+            return false;
+        }
+
         /// <summary>点 (x, z) 是否落在该分区的房间里。未登记的分区一律返回 false。</summary>
         public static bool Contains(string zone, float x, float z)
         {

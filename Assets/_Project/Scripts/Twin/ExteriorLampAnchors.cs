@@ -38,7 +38,7 @@ namespace SchoolTwin.Twin
     /// 所以挂载的同时钉两类 override（走 `MockDataSource.SetOverride`，
     /// 与设备播种同一数据出口，优先级高于波形）：
     ///   · LampHours = 1240h（与投影仪同口径，累计量保留不归零）；
-    ///   · Power 开灯窗口：**19:00–07:00 亮 42W，其余时段灭 0W**（主理人
+    ///   · Power 开灯窗口：**19:00–06:00 亮 42W，其余时段灭 0W**（主理人
     ///     原始诉求原话："路灯只在晚上7.00-早上7.00之间亮"）。时刻读
     ///     `TwinClimate.HourOfDay`（真实时钟与表盘覆盖都在这里收口）。
     ///     刻意不借用 `TwinWeatherBridge.ToTimeOfDay` 的 17 点 Dusk 段 ——
@@ -98,9 +98,11 @@ namespace SchoolTwin.Twin
         /// <summary>开灯功率（W）。交接 §4.3：与室内灯管同口径（量程 0~120、警告线 110）。</summary>
         private const float PowerOnWatt = 42f;
 
-        /// <summary>开灯窗口边界（时）。主理人原话"晚上7.00-早上7.00之间亮" → [19:00, 次日07:00) 亮。</summary>
+        /// <summary>开灯窗口边界（时）。原口径"晚上7.00-早上7.00之间亮" → [19:00, 次日07:00)；
+        /// 【P61 裁决】OnToHour 改 06:00 与视觉 Day 起点（TwinWeatherBridge :130）对齐，
+        /// 避免 06:00–07:00 天已亮路灯还亮。窗口语义不变，仅结束时刻前移 1 小时。</summary>
         private const double OnFromHour = 19.0;
-        private const double OnToHour = 7.0;
+        private const double OnToHour = 6.0;   // 【P61】7.0 → 6.0，与室内日程与视觉 Day 起点同口径
 
         /// <summary>昼夜轮询间隔（秒）。0.5s 足够跟上表盘拖动与电力拉闸。</summary>
         private const float LinkPollSeconds = 0.5f;
@@ -108,7 +110,17 @@ namespace SchoolTwin.Twin
         // ---- 视觉侧常量（主理人 2026-11-17 三项裁决）----
 
         /// <summary>真光源预算：只开离主相机最近的 N 盏，其余靠灯头自发光。</summary>
-        private const int LightBudget = 14;
+        // 【P53 2026-11-20 主理人裁决】14 → 24：原取舍「远处灯=发光亮点、近处灯=照亮路面」
+        // 被推翻——现实里远处路灯的地面光池同样可见（透视让它小而淡，不是没有）。
+        // 24 盏覆盖前后视野纵深 ~100m 的全部灯位；Auto 名额 24 < pixelLightCount(48)，
+        // 分配恒定不引入「光斑随视角跳变」（P39 R1 / P51 的教训）。
+        // FPS 代价：受光大面（雪地）的逐像素灯 pass 14→24（+71%）——若不可接受优先降回 18/16，
+        // 而不是回到「远处无光池」。
+        private const int LightBudget = 24;
+
+        // 【P53】雪幕光柱数组上限。⚠️ 必须与 PrecipitationLit.shader 的 P44_GLOW_MAX 相等
+        //（P28-03 同型病：两侧各一份常量，漂移即静默截断）。护栏判据 P53-03 锁同值。
+        private const int GlowArrayMax = 16;
 
         /// <summary>灯头玻璃材质名（资产实测：2Off=GlassWhite，1a/1d=GlassLamp1）。</summary>
         private const string GlassMatName1 = "GlassWhite";
@@ -380,7 +392,7 @@ namespace SchoolTwin.Twin
                       + "  本次挂载 " + mounted + " 盏（幂等跳过 " + skipped + "）\n"
                       + "  期望 " + table.Count + " 盏 / 实得锚点 " + mountedAnchors.Count + " 盏\n"
                       + "  TwinId：Exterior/Light/RoadLamp_001~100（Zone=Exterior，Category=Light，主理人裁决 1）\n"
-                      + "  LampHours 已钉 1240h；Power 开灯窗口 19:00–07:00（亮 42W / 灭 0W），Exterior 回路可控来电");
+                      + "  LampHours 已钉 1240h；Power 开灯窗口 19:00–06:00（亮 42W / 灭 0W），Exterior 回路可控来电");
 
             if (unclaimed > 0)
                 Debug.LogWarning("[P44] 交接表 " + unclaimed + " 条未匹配到场景路灯：" + claimedSb.ToString());
@@ -480,6 +492,12 @@ namespace SchoolTwin.Twin
             private bool? _lastOn;
             private float _nextPollRealtime;
 
+            // 【P51】夜档投影玻璃快照：只记录「切换前本来就是 Off」的那批（还原时写回 Off）。
+            // Renderer.shadowCastingMode 是运行时属性、不进序列化——退出 Play 引擎自动还原，
+            // 这份快照负责的是 Play 内的翻转还原与 OnDestroy 兜底（与 _glowInstances 同一职责口径）。
+            private readonly List<Renderer> _nightShadowGlass = new List<Renderer>(32);
+            private bool _glassShadowOn;
+
             /// <summary>挂载完成后由 MountAll 调用一次：建视觉缓存 + 钉 LampHours + 按当前时刻定状态。</summary>
             public void Init(List<TwinAnchor> anchors)
             {
@@ -524,7 +542,7 @@ namespace SchoolTwin.Twin
 
             /// <summary>
             /// 开灯判定 = **时段窗口 ∧ 电力闸门**（主理人 2026-11-17 裁决，数据与视觉共用这一份）：
-            ///   · 19:00–07:00 亮（原话"路灯只在晚上7.00-早上7.00之间亮"）；
+            ///   · 19:00–06:00 亮（原话"路灯只在晚上7.00-早上7.00之间亮"）；
             ///   · Exterior 回路拉闸 → 全体路灯灭 —— "电力系统可以控制路灯是否来电"。
             /// </summary>
             private bool LampShouldBeOn()
@@ -575,6 +593,9 @@ namespace SchoolTwin.Twin
                     // 灯灭 → 粒子距离场清零（白天/拉闸时不该有任何"灯周围雪亮"）
                     Shader.SetGlobalFloat("_P44GlowCount", 0f);
                 }
+
+                // 【P51】夜档窗玻璃投影与路灯亮灭同步翻转（见 ApplyGlassNightShadows 注释）
+                ApplyGlassNightShadows(on);
             }
 
             /// <summary>
@@ -614,31 +635,102 @@ namespace SchoolTwin.Twin
                     if (_lamps[i].HeadLight != null) _lamps[i].HeadLight.enabled = chosen.Contains(i);
                 }
 
-                // 【P44 光锥显雪】活跃灯头 → 雨雪粒子的解析距离场（见 PrecipitationLit）
-                PublishGlowLamps(chosen);
+                // 【P44 光锥显雪】活跃灯头 → 雨雪粒子的解析距离场（见 PrecipitationLit）。
+                // 【P53】LightBudget 提到 24 后，雪幕数组只喂**最近的 GlowArrayMax(16) 盏**——
+                // 光柱雪幕是近景效果，远灯的光柱在画面上不足 2 像素、喂进去只烧 shader 循环。
+                PublishGlowLamps(order);
             }
 
             /// <summary>
-            /// 把当前点亮的灯头喂给雨雪粒子的解析距离场（CampusUI/PrecipitationLit
-            /// 的 _P44Glow 全局数组：xyz=灯头世界坐标，w=灯强度）。粒子片元按
-            /// "到灯头距离"整段提亮，做出实拍里贯穿灯头上下的光柱雪幕——
+            /// 【P53 改签名】按**距离升序**的灯号列表（UpdateLightBudget 的 order 前 LightBudget
+            /// 项即当前点亮的盏），把最近 GlowArrayMax 盏喂给雨雪粒子的解析距离场
+            /// （CampusUI/PrecipitationLit 的 _P44Glow 全局数组：xyz=灯头世界坐标，w=灯强度）。
+            /// 粒子片元按"到灯头距离"整段提亮，做出实拍里贯穿灯头上下的光柱雪幕——
             /// 零额外实时光源、零层级，灯灭（白天/拉闸）时清零。
             /// </summary>
-            private void PublishGlowLamps(HashSet<int> chosen)
+            private void PublishGlowLamps(List<int> chosenByDistance)
             {
                 if (_glowLamps == null || _glowLamps.Length != LightBudget)
                     _glowLamps = new Vector4[LightBudget];
 
-                int n = 0;
-                foreach (int idx in chosen)
+                // ⚠️ GlowArrayMax 必须与 PrecipitationLit.shader 的 P44_GLOW_MAX 相等
+                //（P28-03 同型病：两侧各一份常量，漂移就静默截断/越界）。有护栏判据 P53-03 锁同值。
+                int n = Mathf.Min(chosenByDistance.Count, GlowArrayMax);
+                for (int k = 0; k < n; k++)
                 {
-                    LampVisual v = _lamps[idx];
+                    LampVisual v = _lamps[chosenByDistance[k]];
                     float w = v.HeadLight != null ? v.HeadLight.intensity : 1.5f;
                     Vector3 p = v.HeadPos;
-                    _glowLamps[n++] = new Vector4(p.x, p.y, p.z, w);
+                    _glowLamps[k] = new Vector4(p.x, p.y, p.z, w);
                 }
                 Shader.SetGlobalVectorArray("_P44Glow", _glowLamps);
                 Shader.SetGlobalFloat("_P44GlowCount", n);
+            }
+
+            /// <summary>
+            /// 【P51 2026-11-20 主理人报障「晚上 1F 走廊/食堂灯光随视角与移动忽明忽暗，2F 无此问题」】
+            ///
+            /// 根因链（MCP 运行时取证，非猜测）：
+            ///   ① 本类 UpdateLightBudget 每 0.5s 按「距主相机最近 LightBudget 盏」重算路灯集合——
+            ///     玩家移动/转视角时，距离排序边界上的灯 enabled 翻转，它打在室内的光斑瞬间出现/消失；
+            ///   ② 光斑能进室内，是因为 1F 的外窗玻璃（Glass3 走廊南带 / Glass4 北墙整条 /
+            ///     Glass5 西翼食堂幕墙等 24 个 renderer）castShadow=Off——路灯 Spot 虽然开着
+            ///     shadows（100/100 实测非 None），但玻璃不投影，光径直穿玻璃进走廊与食堂，
+            ///     再从食堂门洞透到走廊西端（主理人截图 1/2 尽端门洞光斑、3/4 幕墙光斑即此）；
+            ///   ③ 2F 的窗（y≥4.3）在灯头（y=2.8，锥轴正下、120°）上方，光锥几何上永远够不到
+            ///     ——同样的预算翻转对 2F 零视觉影响，这正是「2F 没问题」的原因。
+            ///
+            /// 修法：夜档（=路灯亮档，本方法与 ApplyVisual 同拍翻转）把 castShadow=Off 的
+            /// 窗玻璃切 On，路灯阴影把光挡在玻璃外——1F 与 2F 一样只剩补光层照明，观感统一。
+            /// 白天还原 Off：白天路灯灭、本无路灯光可挡，而阳光透窗是已验收的白天基线，
+            /// 按 P35「白天画面零变化」红线不动它。LampGlass（灯罩）排除——灯罩投影是
+            /// 现状观感的一部分，且它不是「挡光缺失」的病灶。
+            ///
+            /// 为什么不修预算侧（淡入淡出/加大 LightBudget）：淡入淡出只是把跳变变成滑动，
+            /// 「随移动变亮变暗」依然在；加大预算则把 100 盏 Auto 灯推向 pixelLightCount
+            /// 天花板，重演 P39 R1 的全楼分配抖动。挡在玻璃上是一刀切根——室内亮度从此
+            /// 只由 IndoorFillLight 决定，与 2F 同构。
+            /// </summary>
+            private void ApplyGlassNightShadows(bool on)
+            {
+                if (on == _glassShadowOn) return;   // 翻转拍之外零成本；同一档不重复收集
+
+                if (on)
+                {
+                    // 收集当前所有「不投影的窗玻璃」→ 记录快照 → 开投影。
+                    // 名字判据用 Glass 子串（Glass1~10 / Glass007~010 / GlassPart / CapboardGlass
+                    // 全命中），LampGlass 显式排除。FindObjectsOfType 只在翻转拍跑，成本可忽略。
+                    _nightShadowGlass.Clear();
+                    Renderer[] all = FindObjectsOfType<Renderer>();
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        MeshRenderer mr = all[i] as MeshRenderer;
+                        if (mr == null) continue;
+                        if (mr.shadowCastingMode != UnityEngine.Rendering.ShadowCastingMode.Off) continue;
+                        string n = mr.gameObject.name;
+                        if (n.StartsWith("LampGlass", StringComparison.Ordinal)) continue;
+                        if (n.IndexOf("Glass", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
+                        _nightShadowGlass.Add(mr);
+                    }
+                    _glassShadowOn = true;
+                    Debug.Log("[P51] 夜档窗玻璃投影开启：共 " + _nightShadowGlass.Count +
+                              " 块 castShadow=Off 的玻璃已切 On（路灯光不再透入室内，白天还原）");
+                }
+                else
+                {
+                    // 白天/拉闸：按快照还原 Off。renderer 可能已随场景卸载，逐个判空。
+                    for (int i = 0; i < _nightShadowGlass.Count; i++)
+                    {
+                        Renderer r = _nightShadowGlass[i];
+                        if (r == null) continue;
+                        // 只还原「仍是 On 且由本类打开的」——若别处动过投影状态不越权改写
+                        if (r.shadowCastingMode == UnityEngine.Rendering.ShadowCastingMode.On)
+                            r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                    }
+                    _nightShadowGlass.Clear();
+                    _glassShadowOn = false;
+                }
             }
 
             private void Update()
@@ -666,7 +758,7 @@ namespace SchoolTwin.Twin
 
                 if (changed || force)
                 {
-                    Debug.Log("[P44] 路灯" + (on ? "亮灯（19:00–07:00 窗口内且 Exterior 回路通电）" : "熄灯（不在开灯窗口或 Exterior 回路断电）")
+                    Debug.Log("[P44] 路灯" + (on ? "亮灯（19:00–06:00 窗口内且 Exterior 回路通电）" : "熄灯（不在开灯窗口或 Exterior 回路断电）")
                               + "，共 " + _lamps.Count + " 盏（当前时刻 "
                               + TwinClimate.HourOfDay.ToString("F1", CultureInfo.InvariantCulture) + " 时）");
                 }
@@ -783,7 +875,15 @@ namespace SchoolTwin.Twin
                     // 角度由 tan(半角) = 有效半径/高度 反推：tan(57.5°)=1.57 → 半径 9.6m。
                     // 射程/强度沿用美术变体（r30 / I2）。
                     l.type = LightType.Spot;
-                    l.spotAngle = 115f;
+                    // 【P54 2026-11-20 主理人报障「人在路灯光池内却照不亮角色」】115→150：
+                    // 115° 半角 57.5° 时，垂直人体只有水平距灯 ~2.4m 内才全身在锥内
+                    //（躯干中心高 1.2m、灯头 5.6m→垂直差 4.4m，锥内水平距离=tan57.5°×4.4≈6.9m，
+                    //  但上半身差 4.8m 仅 ~7.5m）——地面光池（半径 9.6m）远大于人体覆盖带，
+                    //  3~6m 处的行人「脚在锥内、躯干在锥外」= 剪影。150° 半角 75°：
+                    //  躯干锥内水平距离扩到 ~16m，光池半径 tan75°×5.6=20.9m（range 30 内平滑落地）。
+                    //  【中心照度与锥角无关】——intensity 是每立体角亮度，锥角只决定覆盖宽度，
+                    //  灯下地面亮度不变、光池变宽更连贯（现实夜路），强度沿用 P50 验收值不动。
+                    l.spotAngle = 150f;
                     l.range = 30f;
                     l.intensity = 2.6f;   // 【P50】原2.0→3.2→回调2.6：3.2 太亮刺眼、连带1楼室内过曝
                     go.transform.rotation = Quaternion.Euler(90f, 0f, 0f);   // 灯口朝下（截光型配光）
@@ -795,7 +895,10 @@ namespace SchoolTwin.Twin
                     // 角度反推：tan(60°)=1.73 → 半径 14.4m，恰好落在现实区间上沿。
                     // 单节点模型分不出两个头，取顶面中心一盏宽角覆盖两头区域。
                     l.type = LightType.Spot;
-                    l.spotAngle = 120f;
+                    // 【P54】120→150：人体覆盖同 1a 推导（躯干锥内水平距离 tan75°×(8.3-1.2)≈26.5m，
+                    // 全身锥内）；地面光池 tan75°×8.3=31m（range 35 内锥边平滑落地 √(35²-8.3²)=34）。
+                    // 中心照度与锥角无关，强度沿用 P50 验收值。
+                    l.spotAngle = 150f;
                     l.range = 35f;
                     l.intensity = 3.2f;   // 【P50】原2.8→4.0→回调3.2：市政双头光池同步柔化
                     go.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
@@ -809,7 +912,11 @@ namespace SchoolTwin.Twin
                     // tan(60°)=1.73 → 半径 5.8m；射程提到 9 保证锥边（6.4m）平滑落地不硬切。
                     // 强度仍沿用美术变体 I1.5。
                     l.type = LightType.Spot;
-                    l.spotAngle = 120f;
+                    // 【P54】120→150：69 盏主力灯型的人体覆盖同 1a 推导（灯头 3.3m→躯干差 2.1m，
+                    // 躯干锥内水平距离 tan75°×2.1≈7.8m，2.5~3m 处的行人全身锥内——正是报障场景）；
+                    // 地面光池 min(tan75°×3.3=12.3m, √(9²-3.3²)=8.4m)=8.4m（range 9 卡边、锥边平滑落地），
+                    // 比原 5.8m 宽 45%。中心照度与锥角无关，强度沿用 P50 验收值。
+                    l.spotAngle = 150f;
                     l.range = 9f;
                     l.intensity = 2.0f;   // 【P50】原1.5→2.6→回调2.0：69盏庭院灯主力，柔化但保留光池（不退回照不亮）
                     go.transform.rotation = Quaternion.Euler(90f, 0f, 0f);   // 灯口朝下（截光配光）
@@ -857,6 +964,18 @@ namespace SchoolTwin.Twin
 
                 // ④ 粒子距离场清零（Domain Reload 关闭时全局量会跨 Play 残留）
                 Shader.SetGlobalFloat("_P44GlowCount", 0f);
+
+                // ⑤ 【P51】夜档窗玻璃投影还原（shadowCastingMode 是运行时态，退出 Play 引擎会自动还原；
+                //    这里兜的是 play 中途场景卸载/销毁的路径——与 ② 的材质还原同一职责口径）
+                for (int i = 0; i < _nightShadowGlass.Count; i++)
+                {
+                    Renderer gr = _nightShadowGlass[i];
+                    if (gr == null) continue;
+                    if (gr.shadowCastingMode == UnityEngine.Rendering.ShadowCastingMode.On)
+                        gr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                }
+                _nightShadowGlass.Clear();
+                _glassShadowOn = false;
 
                 ExteriorLampAnchors.NotifyRunnerDestroyed();
             }

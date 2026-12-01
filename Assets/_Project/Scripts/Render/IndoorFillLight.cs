@@ -985,6 +985,8 @@ private const float GlossClampValue = 0.62f;
             // P39 修正潜伏 bug：!alongX 分支的 x 中心原写成了 (MinZ+MaxZ)*0.5（把 Z 中心当 X
             // 中心），ActZal（X 12.3m × Z 26.5m，唯一 !alongX 分区）的底光因此被放到 x=25.25
             // ——完全在房间外、落进体育馆，这正是礼堂「讲台端昏暗」的隐藏成因之一。
+            // 【P58 布点回退 2026-11-22】半步错位把三灯叠加挪到了别处，在灯管正上方/斜梁对面
+            // 造成天花板局部白爆（主理人 play 实测）。恢复 P42 验收基线公式，等距均布。
             float t = (i + 0.5f) / count;
             float x = alongX ? Mathf.Lerp(z.MinX, z.MaxX, t) : (z.MinX + z.MaxX) * 0.5f;
             float zz = alongX ? (z.MinZ + z.MaxZ) * 0.5f : Mathf.Lerp(z.MinZ, z.MaxZ, t);
@@ -1044,11 +1046,14 @@ private const float GlossClampValue = 0.62f;
         // ── ① XZ 布点（与高度无关，先算好）─────────────────────────────
         // P39b：大房间蛇形双列（沿长轴推进、横轴在 28%/72% 两列间交替）——体育馆宽 ~19m，
         // 单列中轴布点（旧逻辑）左右两侧顶面全程无人覆盖；走廊窄，单列居中即可。
+        // 【P58 布点回退 2026-11-22】此前把走廊 Wash 半步错位以避开灯管位，
+        // 实测反而把白爆挪到了灯管正上方/斜梁对面（主理人 play 见天花板局部惨白）。
+        // 恢复 P39c 验收基线的等距均布公式，与底光布点同口径一起回退。
         float[] xs = new float[washCount];
         float[] zs = new float[washCount];
         for (int i = 0; i < washCount; i++)
         {
-            float t = (i + 0.5f) / washCount;
+            float t = (i + 0.5f) / washCount;   // P58 半步错位回退→P39c 验收基线（2026-11-22）
             float lateralT = (i % 2 == 0) ? 0.28f : 0.72f;
             xs[i] = bigRoom ? (alongX ? Mathf.Lerp(z.MinX, z.MaxX, t) : Mathf.Lerp(z.MinX, z.MaxX, lateralT))
                             : (alongX ? Mathf.Lerp(z.MinX, z.MaxX, t) : (z.MinX + z.MaxX) * 0.5f);

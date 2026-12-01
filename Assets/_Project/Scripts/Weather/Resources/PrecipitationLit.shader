@@ -101,6 +101,10 @@ Shader "CampusUI/PrecipitationLit"
                 // 系数 0.14 → 0.07：灯旁(d≈3m)提亮 ≈0.93→1.23(+32%)、d≈5m ≈0.44→0.73(+66%)，
                 // d≈10m 仍衰减到 0.25 —— 光柱明显但不全场泛白。灯球 emission 已回调到 3.0、
                 // Spot 强度回调过，实测室内/灯球不过曝才定此值。
+                // 【P56 2026-11-20 主理人对比裁决】参考图的"仿真感"= 灯周雪粒整体发亮，
+                // 当前 play 偏弱；**灯光本体零改动**（过曝红线），只提雪粒在灯旁的受亮度：
+                // 0.07 → 0.045——d≈3m 1.23→1.49(+21%)、d≈5m 0.73→0.99(+36%)、d≈10m 0.25→0.36。
+                // 配合密度 12000→18000（+50%），灯旁「亮粒密度」合计 ~2.3 倍逼近参考图雪幕。
                 float3 glow = float3(0, 0, 0);
                 int gcount = (int)_P44GlowCount;
                 for (int gi = 0; gi < P44_GLOW_MAX; gi++)
@@ -108,7 +112,7 @@ Shader "CampusUI/PrecipitationLit"
                     if (gi >= gcount) break;
                     float4 lamp = _P44Glow[gi];
                     float3 d = lamp.xyz - i.wpos;
-                    glow += lamp.w * (1.0 / (1.0 + dot(d, d) * 0.07));
+                    glow += lamp.w * (1.0 / (1.0 + dot(d, d) * 0.045));
                 }
                 // 提亮只加在雪粒自己的覆盖范围内（乘 alpha），粒子间隙不发光
                 c.rgb += glow * c.a;

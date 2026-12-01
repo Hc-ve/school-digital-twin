@@ -212,6 +212,17 @@ namespace SchoolTwin.Twin
                     m.Actions[0].ExpectTolerance = 0.6f;
                     break;
 
+                case "Dispenser":
+                    // 【P59 · 2026-11-20】饮水机设备模型 —— 交互驱动器（TwinWaterMenuDriver）
+                    // 的「电源 开关」走命令链路，拒绝链按这里的动作表校验；没有这张表，
+                    // SetPower 会被「动作不存在」拒绝，菜单按钮就是假的。
+                    // 量程与 InteriorDeviceDataAnchors 的播种/面板实测同口径：
+                    // Power 840W / 量程 0~1000 / 正常 0~900；Status 为开/关两态。
+                    AddProperty(m, "Power", "Power", TwinPropertyKind.Float, "W", 0f, 1000f);
+                    AddAction(m, "SetPower", true, "Power", 0f, 1f, 1f, 500f, 950f, 0f, 0f);
+                    AddProperty(m, "Status", "Status", TwinPropertyKind.Float, "", 0f, 1f);
+                    break;
+
                 case "PC":
                     // ══════════════════════════════════════════════════════════════
                     // 【D6 · 2026-11-02 核实结论】这里的量程分**两种语义**，必须分开
@@ -592,6 +603,26 @@ namespace SchoolTwin.Twin
             "SportRoom2/Light/Main_01",
             "SportRoom3/Light/Main_01",
 
+            // ---- 【P58 · 2026-11-20 主理人报障】电棒（Tube）点位 9 根黑管修复 ----
+            // 78/75/21/79/22/20/109/108/51 这批电棒「通电 42W 却不发光」：
+            // 它们的锚点位置（走廊边带 / 房间间隙，如 z=36.5、x=-40.5）在
+            // TwinRoomBounds 既有分区矩形之外，CollectLampGroup 的
+            // Contains(zone, 灯管位置) 把它们全部剔出代表灯的收集组 →
+            // 表现层永不接管 → 黑管。对照组 076/073/074 恰落在矩形内所以正常。
+            // 修法：把 9 根直接加进同步白名单 —— SyncOne 会以锚点自己的
+            // VisualTarget（它头顶那根灯管）为 main 建表现，emission 跟随
+            // Power/亮度，与 076 完全同源。**不含 SportHall 篮球场探照灯**
+            //（主理人 2026-11-20 明确排除；Main_01 原有照明行为不变）。
+            "Corridor2/Light/Tube_078",
+            "Corridor2/Light/Tube_075",
+            "Corridor2/Light/Tube_079",
+            "ActZal/Light/Tube_021",
+            "ActZal/Light/Tube_022",
+            "ActZal/Light/Tube_020",
+            "SportRoom1/Light/Tube_109",
+            "SportRoom1/Light/Tube_108",
+            "Class2-2/Light/Tube_051",
+
             // ---- 【P19】门 4 扇（礼堂双开门 + 体育馆三间）----
             // 礼堂那扇是 `DoorDouble02`（双开），枢轴在 (-43.09, 3.56, 30.69)，
             // 与 `Door07a` 不是同一个预制体，表现层按「两扇门叶各转一半」处理。
@@ -641,6 +672,25 @@ namespace SchoolTwin.Twin
             // 其中一台已经被 `Corridor1/Alarm/Fire_01` 占用，铃挂在**另一台**上
             // （同一个物体上不放两个锚点 —— 一个属性只能有一个主人，99 号清单第 19 条）。
             "Corridor1/Bell/Speaker_01",
+
+            // ---- 【P60】饮水机 2 台（静态白名单，**不走 RegisterDynamic**）----
+            //
+            // 【为什么要加进这张表】走近饮水机弹「接水 / 电源关 / 加热」三个按钮，
+            // 但点电源报「该设备暂未接入控制」—— TwinCommandCenter.TrySend 的
+            // `TwinControlScope.IsEnabled(twinId)` 判据查的就是这张表。
+            // 锚点由 InteriorDeviceDataAnchors 挂（zone/Water/Dispenser_NN，只写数据），
+            // 之前没人把它们登记为受控点位，所以按钮是假的。
+            //
+            // 【为什么不用 RegisterDynamic】P45 血泪教训：那个方法让 123 根电棒进
+            // ControlScope，Presenter 给每盏建 intensity=2.0 点光源 → 全场景过曝，
+            // 主理人已裁决回退。饮水机是 2 台、TwinId 固定、场景不变，
+            // 静态白名单零风险，也不需要任何运行时注册（那正是过曝链的入口）。
+            //
+            // 【前置条件已核对】Dispenser 设备模型有 SetPower 动作 + Power 回读判据
+            // （本文件 case "Dispenser"，P59 已补），CommandCenter 的
+            // TryBuildExpectation 有判据 → 不会报「该动作没有回读判据」。
+            "Corridor1/Water/Dispenser_01",
+            "Corridor1/Water/Dispenser_02",
         };
 
         public static bool IsEnabled(string twinId)

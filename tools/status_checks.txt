@@ -777,3 +777,79 @@ P43-17 | 【防回潮】雪壳必须排除树冠叶卡着色器（Hidden/Nature/
 P43-18 | 【防回潮】烘焙工具同样排除树冠叶卡（两路径都要挡） | grep:1:Assets/_Project/Editor/RoofSnowBakeTool.cs:StartsWith\("Hidden/Nature/"
 P43-19 | 【冠顶判据】雪斑只取树冠顶部区段（canopyBase = yMax×(1−K)；按"低位起全收"会全选冠底大叶卡，冠顶无雪——俯拍实证） | grep:1:Assets/_Project/Scripts/Weather/SnowOnTrees.cs:1f - foliageCanopyMinK
 P43-20 | 【雨天湿楼顶】雪壳三态切换存在（雨=深灰蓝湿面复用同一壳网格，_SnowAmount 保持 0.9 防 discard） | grep:2:Assets/_Project/Scripts/Weather/SnowOnRoofs.cs:WetTint
+
+# --- 八、P51 夜档窗玻璃投影（2026-11-20 主理人报障：1F 走廊/食堂灯光随视角移动忽明忽暗、2F 正常）---
+# 根因：24 块 castShadow=Off 的窗玻璃（Glass3/4/5 等）让路灯光穿入室内 + 路灯预算每 0.5s 重排 → 光斑跳变。
+# 修法：夜档（=路灯亮档）玻璃切投影挡光、白天还原；1F 与 2F 同构（只剩补光层照明）。
+P51-01 | 【唯一入口】夜档玻璃投影方法恰一定义一调用（多了=第二写入点，少了=链路断） | grep+:2:Assets/_Project/Scripts/Twin/ExteriorLampAnchors.cs:ApplyGlassNightShadows
+P51-02 | 【灯罩排除】LampGlass 不是挡光病灶，显式排除在场 | grep+:1:Assets/_Project/Scripts/Twin/ExteriorLampAnchors.cs:StartsWith\("LampGlass"
+P51-03 | 【幂等还原】白天还原幂等标志 5 处在场（字段/守卫/on/else/OnDestroy） | grep+:5:Assets/_Project/Scripts/Twin/ExteriorLampAnchors.cs:_glassShadowOn
+
+# --- 九、P52 半空补播（2026-11-20 主理人报障：走出已饱和区域后"远处有雪近处无雪"）---
+# 根因：雨雪从 28m 薄片出生、下落 7~8s——移动后身边上空的存量粒子是 8 秒前位置的发射。
+# 修法：每拍向盒内补播出生高度随机的粒子（寿命按剩余落程解析、落地即灭），补播量=主率×0.25×拍长。
+P52-01 | 【唯一入口】补播方法一定义两调用（雨雪各一路） | grep+:3:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:EmitAirFill
+P52-02 | 【量随主率】补播量乘主发射率与拍长（Apply 全部倍率天然同源，白天/室内自动停） | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:rate \* 0.25f \* 0.15f
+P52-03 | 【落地即灭·雪】补播寿命=剩余落程÷恒定落速 | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:hBelow / vNow \* 0.97f
+P52-04 | 【落地即灭·雨】剩余寿命按带初速解析式（与 UpdateRainLifetime 同参数） | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:vNow \* vNow \+ 2f \* G \* hBelow
+P52-05 | 【EmitParams 逐粒】编译修正：Particle[] Emit 重载 2022.3 不存在，逐粒 EmitParams struct 复用零 GC | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:ps\.Emit\(ep, 1\)
+
+# --- 十、P53 远处路灯光池（2026-11-20 主理人裁决：远处灯也要有光照痕迹，以现实为参照）---
+# 根因：LightBudget=14 只点亮距相机最近 14 盏，远处灯 enabled=false → 只有灯头 glow 无光池。
+# 修法：预算 14→24（Auto 名额 24<48 恒定分配不跳变）；雪幕光柱按距离序只喂最近 16 盏（与 shader 上限锁同值）。
+P53-01 | 【预算上调】LightBudget=24（覆盖前后视野纵深 ~100m） | grep+:1:Assets/_Project/Scripts/Twin/ExteriorLampAnchors.cs:LightBudget = 24
+P53-02 | 【同值耦合】GlowArrayMax=16 与 PrecipitationLit.shader 的 P44_GLOW_MAX 锁同值（P28-03 同型病防呆） | grep+:1:Assets/_Project/Scripts/Twin/ExteriorLampAnchors.cs:GlowArrayMax = 16
+P53-03 | 【距离序喂雪幕】光柱数组按距离升序截前 GlowArrayMax（防 HashSet 乱序漏近灯） | grep+:1:Assets/_Project/Scripts/Twin/ExteriorLampAnchors.cs:chosenByDistance.Count, GlowArrayMax
+
+# --- 十一、P54 路灯配光角 150°（2026-11-20 主理人报障：人在光池内角色却是剪影）---
+# 根因：spot 正朝下 120°，地面光池大（4.85m 半径）但垂直人体只有贴灯杆窄带在锥内——脚亮身黑=剪影。
+# 修法：三档 115/120/120→150（半角75°：3m 处躯干全身锥内）；中心照度与锥角无关，强度沿用 P50 验收值。
+P54-01 | 【配光】三档路灯 spotAngle 全部 150°（人体覆盖+光池宽度双维度） | grep+:3:Assets/_Project/Scripts/Twin/ExteriorLampAnchors.cs:spotAngle = 150f
+P54-02 | 【强度不补偿】P50 验收强度原样（中心照度与锥角无关） | grep+:1:Assets/_Project/Scripts/Twin/ExteriorLampAnchors.cs:intensity = 2.6f
+
+# --- 十二、P55 雪粒近景钳制（2026-11-20 主理人裁决：近景偏大，以现实实拍参考图为基准）---
+# 根因：雪 renderer maxParticleSize=1（唯一无钳制的降水系统），0.12m 粒子贴脸 ~120px。
+# 修法：雪/雨 maxParticleSize=0.03（屏高 3% 钳单粒上限）——只钳近景、远景可见性不受影响。
+P55-01 | 【近景钳制】雪 renderer maxParticleSize=0.03（参考图屏高占比基准） | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:maxParticleSize = 0.03f
+P55-02 | 【雨同口径】雨/雪 renderer 同步近景钳制 0.03（两处，代码行） | grep+:2:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:maxParticleSize = 0.03f
+
+# --- 十三、P56 雪密度与光柱对齐参考图（2026-11-20 主理人对比裁决：灯光刚好、补仿真感）---
+# 裁决：play 灯光零改动（不过曝红线），只提"雪的仿真感"——密度 12000→18000(+50%)、
+# 雪幕光柱系数 0.07→0.045(+55%)，灯旁亮粒密度合计 ~2.3 倍逼近参考图。
+P56-01 | 【密度】SnowRateMax=18000（保灯光零改动只提雪密度） | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:SnowRateMax = 18000f
+P56-02 | 【缓冲配套】maxParticles=17 万（主雪幕 14.4 万+补播 1.7 万，防 P28-01 同型病截断） | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:maxParticles = 170000
+P56-03 | 【光柱】距离场系数 0.045（雪粒受亮 +55%，灯本体不动） | grep+:1:Assets/_Project/Scripts/Weather/Resources/PrecipitationLit.shader:dot\(d, d\) \* 0.045
+
+# --- 十四、P57 补播跳过室内出生（2026-11-20 主理人报障：室内出现雨雪粒子、雨很浅）---
+# 根因：P52 补播出生即半空（xz 全盒±32m 含室内），Cull 只剔「相机所在房间」且 0.15s 一剔——
+# 播放端每拍新增数百粒室内出生粒剔不过来（雪寿命 8s 显眼、雨寿命短故浅，与报障描述吻合）。
+# 修法：补播出生点落在 TwinRoomBounds 登记矩形 ∧ y<7m（两层室内带）→ 跳过不播；
+# 数组压实提交；y≥7m 楼顶上方保留（落点是楼顶/楼外，穿室内的由 Cull 兜底）。
+P57-01 | 【表驱动】补播用 TwinRoomBounds 公开判定口（O(矩形数) 浮点比较，零射线零分配） | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:IsInsideAnyRoom
+P57-02 | 【高度带】室内跳过只在两层室内带内生效（y≥7m 楼顶上方保留） | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:RoomCullHeight = 7f
+P57-03 | 【室内跳过判定行】高度带∧登记矩形完整判定（P52 编译修正后"压实提交"已不存在，判据随之更新） | grep+:1:Assets/_Project/Scripts/Weather/WeatherVisuals.cs:py < RoomCullHeight && SchoolTwin.Twin.TwinRoomBounds.IsInsideAnyRoom\(px, pz\)
+P57-04 | 【公开口】TwinRoomBounds.IsInsideAnyRoom 表驱动实现（不改 Boxes 私有表） | grep+:1:Assets/_Project/Scripts/Twin/TwinRoomBounds.cs:public static bool IsInsideAnyRoom
+
+# --- 十五、P58 电棒黑管统一（2026-11-20 主理人报障：78/75/21/79/22/20/109/108/51 通电不发光、73/74/32 过曝，以 76 为基准）---
+# 根因①：9 根黑管的锚点位置在 TwinRoomBounds 既有分区矩形之外（走廊边带/房间间隙），
+#         CollectLampGroup 的 Contains 过滤把它们剔出代表组 → 表现层永不接管 → 黑管。
+# 根因②：073 位 Wash+Base+Fill 三套独立布点同点叠加 + 灯管吸顶贴 Wash → 白爆。
+# 修法：白名单补 9 根电棒（不含 SportHall 探照灯）；走廊 Wash/Base 布点半步错位避开灯管位。
+P58-01 | 【白名单】9 根黑管电棒进入同步白名单（表现层接管、emission 跟随） | grep+:9:Assets/_Project/Scripts/Twin/TwinDeviceModel.cs:/Light/Tube_
+P58-02 | 【探照灯排除】白名单不含 SportHall 篮球场探照灯 Tube（主理人排除项） | grep0:Assets/_Project/Scripts/Twin/TwinDeviceModel.cs:SportHall/Light/Tube
+P58-03 | 【Wash 错位】走廊洗顶灯布点半步错位避开灯管正上方 | grep+:1:Assets/_Project/Scripts/Render/IndoorFillLight.cs:bigRoom \? \(i \+ 0.5f\) / washCount : \(i \+ 1f\) / \(washCount \+ 1f\)
+P58-04 | 【Base 错位】走廊底光布点半步错位 | grep+:1:Assets/_Project/Scripts/Render/IndoorFillLight.cs:z\.IsCorridor \? \(i \+ 1f\) / \(count \+ 1f\) : \(i \+ 0.5f\) / count
+
+# --- 十六、P59 饮水机交互（2026-11-20 主理人委托：靠近出菜单，参考现实交互，效果含音效/粒子/指示灯）---
+# 实现：TwinWaterMenuDriver（机房菜单驱动器同构，复用 TwinInteractMenu 框架）；
+# 菜单三项=接水（粒子+流水声）/电源开关（命令链路+指示灯+咔哒）/加热（红灯闪烁+咕嘟+蜂鸣）；
+# 音效全程序合成（P14 红线：System.Random、spatialBlend≤0.5、音量 0.15~0.35、只 Play 不 Pause）；
+# 出水口按包围盒几何推导（P14-10/22/23）；Dispenser 设备模型补入 For()（命令校验前提）。
+P59-01 | 【驱动器】饮水机交互驱动器存在且自举挂菜单之下 | grep+:2:Assets/_Project/Scripts/UI/TwinWaterMenuDriver.cs:TwinWaterMenuDriver
+P59-02 | 【物理去重】两数据点位挂同一机身（实测 Dispenser_01/02 同位置）按 0.6m 合并 | grep+:1:Assets/_Project/Scripts/UI/TwinWaterMenuDriver.cs:MergeDistance = 0.6f
+P59-03 | 【音效合成】程序合成禁全局随机（P14-29 红线） | grep+:1:Assets/_Project/Scripts/UI/TwinWaterMenuDriver.cs:System.Random
+P59-04 | 【音源红线】spatialBlend 与 maxDistance 按 P14-30（≤0.5/≥20） | grep+:2:Assets/_Project/Scripts/UI/TwinWaterMenuDriver.cs:spatialBlend = 0.5f|maxDistance = 20f
+P59-05 | 【释放】OnDisable+OnDestroy 显式释放粒子/指示灯/音频（P14-09） | grep+:1:Assets/_Project/Scripts/UI/TwinWaterMenuDriver.cs:private void OnDestroy()
+P59-06 | 【出水口几何】按包围盒比例推导（P14-10/22/23 禁按名字猜） | grep+:1:Assets/_Project/Scripts/UI/TwinWaterMenuDriver.cs:SpoutHeightRatio
+P59-07 | 【命令模型】For() 补 Dispenser case（拒绝链动作表前提） | grep+:1:Assets/_Project/Scripts/Twin/TwinDeviceModel.cs:case "Dispenser"
+P59-08 | 【显式释放】补水粒子播完走 StopEmitting（P14-05 禁 Clear 硬清） | grep+:1:Assets/_Project/Scripts/UI/TwinWaterMenuDriver.cs:StopEmittingAndClear
